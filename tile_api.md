@@ -206,8 +206,8 @@ alignment it will ever need rather than reason case by case.
 ## `TLOAD` / `TSTORE` — one transfer, one task
 
 ```cpp
-AGTask ld = TLOAD(l2Tile, tcmTile, deps...);    // into L2 / Weight / LUT / Bias
-AGTask st = TSTORE(tcmTile, l2Tile, deps...);   // L2 back out to TCM
+AsyncTask ld = TLOAD(l2Tile, tcmTile, deps...);    // into L2 / Weight / LUT / Bias
+AsyncTask st = TSTORE(tcmTile, l2Tile, deps...);   // L2 back out to TCM
 ```
 
 Both take a destination tile and a source tile with the same element type and
@@ -245,10 +245,10 @@ Engines run concurrently, and the scalar core only *issues* work. Ordering is
 expressed by passing task handles into later submissions:
 
 ```cpp
-AGTask t0 = TLOAD(dst0, src0);          // no deps: t0 and t1 may run together
-AGTask t1 = TLOAD(dst1, src1);
-AGTask t2 = TLOAD(dst2, src2, t0, t1);  // waits for both
-AGTask t3 = TLOAD(dst3, src3, t2);      // chained
+AsyncTask t0 = TLOAD(dst0, src0);          // no deps: t0 and t1 may run together
+AsyncTask t1 = TLOAD(dst1, src1);
+AsyncTask t2 = TLOAD(dst2, src2, t0, t1);  // waits for both
+AsyncTask t3 = TLOAD(dst3, src3, t2);      // chained
 TWAIT(t3);                              // scalar blocks here
 ```
 
@@ -270,7 +270,7 @@ to a container, and the container is what gets submitted:
 VecKernel k;
 TADD(k, dst, src0, src1);
 TADD(k, dst2, dst, src2);
-AGTask t = k.submit(ld0, ld1);   // one task, runs after both loads
+AsyncTask t = k.submit(ld0, ld1);   // one task, runs after both loads
 TWAIT(t);
 ```
 
@@ -305,8 +305,8 @@ one multiply, so `TMATMUL` behaves like `TLOAD`, not like `TADD`:
 
 ```cpp
 TileRight<_Float16, 64, 64> b;         // weight buffer
-AGTask lw = TLOAD(b, bInTcm);          // weights must be resident first
-AGTask mm = TMATMUL(c, a, b, lw);      // c = a * b, c and a in L2
+AsyncTask lw = TLOAD(b, bInTcm);          // weights must be resident first
+AsyncTask mm = TMATMUL(c, a, b, lw);      // c = a * b, c and a in L2
 ```
 
 When the tensor engine reads A from and writes C to L2 directly there are no
@@ -340,14 +340,14 @@ int main() {
   TASSIGN<1 * Bytes>(y);
   TASSIGN<2 * Bytes>(z);
 
-  AGTask l0 = TLOAD(x, a);
-  AGTask l1 = TLOAD(y, b);
+  AsyncTask l0 = TLOAD(x, a);
+  AsyncTask l1 = TLOAD(y, b);
 
   VecKernel k;
   TADD(k, z, x, y);
-  AGTask add = k.submit(l0, l1);
+  AsyncTask add = k.submit(l0, l1);
 
-  AGTask st = TSTORE(out, z, add);
+  AsyncTask st = TSTORE(out, z, add);
   TWAIT(st);
   return 0;
 }
