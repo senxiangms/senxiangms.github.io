@@ -37,7 +37,8 @@ O = P V                    [n, d]
 ```
 
 The output is `[n, d]` — for a 2048-token prompt with `head_dim` 128, that is
-1 MiB in fp32. The intermediate `S` is `[n, n]`: 4.2 million entries, 16 MiB. A core on this chip has 256 KiB of L2 and 16 KiB of vector L1. `S` is
+1 MiB in fp32. The intermediate `S` is `[n, n]`: 4.2 million entries, 16 MiB.
+A core on this chip has 256 KiB of L2 and 16 KiB of vector L1. `S` is
 not merely inconvenient to keep, it is two orders of magnitude too large, and
 it grows quadratically while the output grows linearly.
 
@@ -148,36 +149,64 @@ handed to it.
 
 # 2. The interface: what goes in and what comes out
 
-*TBD.* What this section covers:
+The whole entry is eight 32-bit words:
 
-- The eight-argument entry `flash_attention_varlen`, and why eight: the
-  `launchKernel` / fatbin wrapper has an eight-argument ceiling, so the three
-  per-request arrays (q lengths, kv lengths, stage) are packed into one
-  `int32[3, batch]` metadata block.
-- The five device addresses: Q, K page table, V page table, request metadata,
-  O — plus the Q/O channel-group index table, `batchSize` and `totalQ`.
-- **Layout.** Q and O are `[q_pie, total_q, 16]`: a *pie* is a group of 16
-  channels, so a token's pie is 32 bytes and four consecutive tokens are
-  exactly 128 bytes — the DMA granule. Everything ragged in this kernel traces
-  back to that 128-byte granule.
-- **Why `total_q` is rounded up to a multiple of 4**, and why that rounding is
-  a contract term rather than something the compute body handles: a 4-row
-  write window that ran off the end would land in the next channel group,
-  i.e. another head's token 0.
-- **The page-table index table**, the one argument that exists purely because
-  of a compile-time constraint: `TensorView` strides must be constants, the
-  stride here contains the runtime `total_q`, so the runtime part is moved
-  into MGATHER indices instead.
-- **DMA site budget**, introduced here because it explains several interface
-  decisions. Every static DMA instruction in the emitted kernel consumes
-  *immutable modify slots* on its engine — RDMA/WDMA 128 each, DLT only 64 —
-  and the task-submitting loops must be fully unrolled. "One more transfer" is
-  "one more site", and that is the currency the whole design is spending.
-- A table mapping each entry argument to the tile types it becomes inside the
-  kernel, so the rest of the article can say `TileLeft` and `TileRightL2`.
-- The static/dynamic split: head counts, `head_dim` and `nodeUsed` are
-  compile-time; lengths, stages, addresses and the buffer slot index are
-  runtime.
+```cpp
+extern "C" int flash_attention_varlen(
+    uint32_t qAddr,            // q_dtype[q_pie, total_q, 16], read only
+    uint32_t kPageTableAddr,   // uint32_t[P + 7], absolute K page numbers
+    uint32_t vPageTableAddr,   // uint32_t[P + 7], absolute V page numbers
+    uint32_t reqMetadataAddr,  // int32_t[3, batch]: q_lens, kv_lens, stages
+    uint32_t qPieOffsetsAddr,  // uint32_t[q_pie], channel-group index table
+    uint32_t outAddr,          // q_dtype[q_pie, total_q, 16], write only
+    uint32_t batchSize,
+    uint32_t totalQ);
+```
+
+Eight is not a round number, it is the ceiling of the `launchKernel` / fatbin
+wrapper. That is why the three per-request arrays are not three arguments but
+one `int32[3, batch_size]` block, and why the shapes that could have been
+passed — head counts, `head_dim`, the node split — are compile-time template
+parameters instead. Everything still in the signature is something the host
+genuinely cannot know when the kernel is built.
+
+**Q and O are `[q_pie, total_q, 16]`.** A *pie* is a group of 16 channels, so
+one token's pie is 32 bytes, and four consecutive tokens are exactly 128 bytes
+— the DMA granule. Nearly every ragged case in this kernel is downstream of
+that number. `total_q` is `sum(q_lens)` rounded up to a multiple of 4, as a
+contract term rather than something the compute body handles: the output is
+written in 4-row windows, and a window running off the end would land in the
+next channel group, which is another head's token 0.
+
+**K and V are reached only through page tables.** An entry is an absolute page
+number, and the page's address is that number times the compile-time
+`page_bytes` — there is no cache base address to add, and none is passed. Each
+table carries seven padding entries past its last real one, because a tail
+block still gathers a fixed number of pages.
+
+**`qPieOffsets` exists purely because of a compile-time constraint.** The pie
+segments of one token block are `total_q * 32` bytes apart, and `total_q` is a
+runtime value, while a `TensorView`'s stride must be a constant. Splitting the
+load per pie would cost `q_pie` transfers; instead the stride is fixed at the
+128-byte granule and the runtime part is moved into `MGATHER` indices, which
+are read from memory. The table is just `p * total_q / 4`, computed once on
+the host.
+
+That the choice is made on transfer count rather than on bytes is worth
+stating here, because it recurs: every static DMA instruction in the emitted
+kernel occupies *immutable modify slots* on its engine — 128 each for RDMA and
+WDMA, only 64 for DLT — and the submission loops are fully unrolled, so one
+more transfer in the source is one more permanent site. Site budget, not
+bandwidth, is what most of the interface is paying for.
+
+The split between what is fixed and what is passed:
+
+| Compile time | Run time |
+|---|---|
+| `head_dim`, Q/KV head counts, `nodeUsed` | all five addresses |
+| dtypes, `page_bytes`, the pie count | per-request lengths and stages |
+| block shapes, L2 slot offsets | `batchSize`, `totalQ`, page numbers |
+| every tile layout and valid shape | the buffer slot index, 0 or 1 |
 
 # 3. Splitting the workload, and the loop skeleton on one NoC node
 
