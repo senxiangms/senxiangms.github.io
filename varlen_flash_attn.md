@@ -1,6 +1,6 @@
 ---
 layout: page
-title: "Varlen Flash Attention with a Tile API"
+title: "Varlen Flash Attention using a Tile API"
 ---
 
 *Outline only — section skeleton, prose to be filled in.*
@@ -13,33 +13,138 @@ variable-length paged Flash Attention, from the entry signature down to the
 eleven-step chain that runs per KV block.
 
 It is the kernel worth writing up, because it uses every part of the API at
-once: ragged tiles, two matmul operand layouts, gather from a page table, an
-online softmax carried across blocks in vector registers, and a software
-pipeline that overlaps four engines while the scalar core waits exactly once
-per batch.
+once: ragged shapes handled three different ways — a valid shape smaller than
+the capacity shape, a generated mask, and a bounded write-back — two matmul
+operand layouts, gather from a page table, an online softmax whose state is
+carried across blocks in L2, and a software pipeline that overlaps four
+engines while the scalar core waits exactly once per batch.
 
 # 1. What varlen paged Flash Attention is
 
-*TBD.* What this section covers:
+The name has three parts, and each one is a separate problem. *Attention* is
+the computation. *Flash* is how it is arranged so that the intermediate never
+has to exist. *Varlen* and *paged* are what serving a real batch of requests
+does to the shapes and the addressing.
 
-- Attention in one screen of math; why the naive form materialises an `S x S`
-  score matrix that does not fit in 256 KiB of L2.
-- Flash Attention as the fix: tile the score matrix along KV, keep a running
-  row max `m` and row sum `l`, rescale the accumulator by `exp(m_old - m_new)`
-  as each block arrives. One pass, `O(block)` memory.
-- **Varlen**: a batch of requests with different lengths, stored packed rather
-  than padded — `sum(q_len)` tokens concatenated, with per-request lengths in
-  a metadata array. The batch dimension disappears from the layout.
-- **Paged**: K and V do not live in a contiguous tensor at all. They live in a
-  cache of fixed 16-token pages, addressed through a per-request page table of
-  absolute page numbers. The kernel never sees a KV base address; it gathers
-  pages.
-- The four request stages that share one entry point — prefill, chunk prefill,
-  decode, and a `move` passthrough — and what the causal mask means for each.
-  A single launch mixes them.
-- Why all of this is a *kernel author's* problem rather than a framework's:
-  every one of those variations changes the valid shape of a tile, and the
-  valid shape is what the DMA engine is configured with.
+## Attention, and the matrix that does not fit
+
+For one head, with `Q`, `K`, `V` of shape `[n, d]`:
+
+```text
+S = Q K^T / sqrt(d)        [n, n]
+P = softmax(S, axis=-1)    [n, n]
+O = P V                    [n, d]
+```
+
+The output is `[n, d]` — for a 2048-token prompt with `head_dim` 128, that is
+1 MiB in fp32. The intermediate `S` is `[n, n]`: 4.2 million entries, 16 MiB. A core on this chip has 256 KiB of L2 and 16 KiB of vector L1. `S` is
+not merely inconvenient to keep, it is two orders of magnitude too large, and
+it grows quadratically while the output grows linearly.
+
+It is also not wanted. Nothing downstream reads `S` or `P`; they exist only
+because `softmax` was written as a function of a whole row.
+
+## Flash Attention: never form the row
+
+Flash Attention computes the same `O` without ever holding a full row of `P`.
+Walk `K` and `V` in blocks of `B` tokens. For a block of query rows, keep
+three things: the running row max `m`, the running row sum `l`, and the output
+accumulator `O`. For KV block `j`:
+
+```text
+S_j     = Q K_j^T / sqrt(d)                 [rows, B]
+m_new   = max(m, rowmax(S_j))
+alpha   = exp(m - m_new)                    rescale factor, per row
+P_j     = exp(S_j - m_new)                  [rows, B]
+l       = alpha * l + rowsum(P_j)
+O       = alpha * O + P_j V_j
+m       = m_new
+```
+
+and divide once at the end: `O / l`. The `alpha` factor is what makes this
+exact rather than approximate. Each time a larger maximum appears, everything
+accumulated so far was exponentiated against a smaller one, and multiplying by
+`exp(m_old - m_new)` corrects it — algebraically, not statistically. The
+result is the same softmax, reassociated.
+
+What this buys is a working set of `O(rows x B)` that does not depend on `n`.
+`S_j` for a 16-row by 128-token block is 8 KiB in fp32; it fits, it is reused
+immediately, and it is thrown away. The cost is that the KV loop is now
+sequential in a specific way — `m`, `l` and `O` carry across blocks, and that
+dependency is the backbone of the pipeline in part 4.
+
+## Varlen: the batch is packed, not padded
+
+A serving batch is a set of independent requests with unrelated lengths: a
+70-token prompt, a 3-token prompt, a single decode step against 300 tokens of
+history. The obvious layout is `[batch, max_seqlen, heads, d]`, padded. For
+that example the padding is most of the tensor, and because attention is
+quadratic, the wasted compute is worse than the wasted memory.
+
+The varlen layout drops the batch dimension entirely. All Q tokens of all
+requests are concatenated along one axis, and the per-request lengths are
+passed separately as metadata:
+
+```text
+padded                            packed (varlen)
+┌──────────────────────────┐      ┌────────────┬──┬─┐
+│ req 0 ███████░░░░░░░░░░░ │      │ req 0      │r1│2│   q_lens = [70, 3, 1]
+│ req 1 ███░░░░░░░░░░░░░░░ │      └────────────┴──┴─┘
+│ req 2 █░░░░░░░░░░░░░░░░░ │        74 tokens, no holes
+└──────────────────────────┘
+  3 x 70 tokens, 70% padding
+```
+
+Nothing is wasted, and nothing lines up any more. A request no longer starts
+at a known offset — it starts wherever the previous one ended. Tile boundaries
+and request boundaries are unrelated, so a block of query rows can straddle
+two requests, and the last block of anything is some arbitrary size. That is
+the raggedness this kernel spends most of its complexity on.
+
+## Paged: K and V are a list of page numbers
+
+The second layout decision comes from the KV cache rather than from this
+kernel. A live request's KV grows by one token per decode step, and its final
+length is not known when it starts. Allocating a contiguous buffer per request
+means reserving the maximum length for every one of them.
+
+So the cache is paged: fixed 16-token pages drawn from a shared pool, and a
+request's KV is described by a *page table*, a list of absolute page numbers
+in the order the tokens appear. K and V get separate tables.
+
+The consequence for the kernel is addressing. There is no KV base address, and
+no stride that walks a request's tokens — reading a KV block means reading a
+run of page-table entries, then gathering those pages. The page numbers are
+runtime data, so this is the one place where the addressing genuinely cannot
+be folded into a compile-time constant, and it is why `MGATHER` exists in the
+inner loop. The cache itself is read-only here: allocating pages, appending
+the current token's K and V, and updating the tables all happen before the
+launch and belong to the caller.
+
+## The stages
+
+A single launch mixes requests in different states, and a per-request stage
+flag selects what the mask means:
+
+| Stage | `q_len` / `kv_len` | What it computes |
+|---|---|---|
+| Prefill | `q_len == kv_len` | causal attention from position 0 |
+| Chunk prefill | `kv_len >= q_len` | prefix fully visible, in-block causal |
+| Decode | `q_len == 1` | all valid KV visible, including this token |
+
+Chunk prefill is prefill split across launches so a long prompt does not
+monopolise the device: the first `prefix_len = kv_len - q_len` tokens are
+already in the cache and fully visible, and only the new tokens are causal
+among themselves. Decode is the degenerate case with a single query row and
+nothing to mask.
+
+An explicit stage per request is itself a departure from the upstream varlen
+interface, where these are not three modes but three parameter settings of one
+kernel — the relationship between `cu_seqlens_q` and the used KV length says
+everything the mask needs, and the launch grid is recomputed from the host
+every step. Here the kernel image is fixed at compile time and a scalar core
+walks the batch itself, so the distinctions it cannot recompute have to be
+handed to it.
 
 # 2. The interface: what goes in and what comes out
 
