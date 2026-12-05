@@ -16,5 +16,6 @@ title: Making low-cost HPC
 - [Creating an MLIR Dialect by Hand with mlir::Dialect](mlir_dialect)
 - [Producer and consumer: why NPU programming needs an abstraction](producer_consumer)
 - [A Tile-level API for NPU kernels](tile_api)
+- [Varlen Flash Attention with a Tile API](varlen_flash_attn)
 - [1. Extending LLVM to Create Your Own Device Programming Language: Introduction](extend_llvm)
 - [2. Extending LLVM to Create Your Own Device Programming Language: LLVM intrinsic lowering](llvm_pass)
