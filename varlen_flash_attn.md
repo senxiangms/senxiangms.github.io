@@ -153,8 +153,15 @@ The whole entry is eight 32-bit words:
 
 ```cpp
 extern "C" int flash_attention_varlen(
-    uint32_t qAddr,            // q_dtype[q_pie, total_q, 16], read only
-    uint32_t kPageTableAddr,   // uint32_t[P + 7], absolute K page numbers
+    uint32_t qAddr,
+    // q_dtype[q_pie, total_q, 16], read only
+    // q_pie * 16 is the number of channels this NoC node owns; the
+    // hardware layout requires them split into 16-channel groups (pies)
+    uint32_t kPageTableAddr,
+    // uint32_t[P + 7], absolute K page numbers, 16 tokens per page
+    // a tail block still gathers a fixed page count (8 on the four-core
+    // path, 4 on the single-core one), so it reads up to 7 entries past
+    // the request's last one; the padding keeps that read legal
     uint32_t vPageTableAddr,   // uint32_t[P + 7], absolute V page numbers
     uint32_t reqMetadataAddr,  // int32_t[3, batch]: q_lens, kv_lens, stages
     uint32_t qPieOffsetsAddr,  // uint32_t[q_pie], channel-group index table
@@ -162,7 +169,6 @@ extern "C" int flash_attention_varlen(
     uint32_t batchSize,
     uint32_t totalQ);
 ```
-
 Eight is not a round number, it is the ceiling of the `launchKernel` / fatbin
 wrapper. That is why the three per-request arrays are not three arguments but
 one `int32[3, batch_size]` block, and why the shapes that could have been
