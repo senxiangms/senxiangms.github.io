@@ -163,7 +163,10 @@ extern "C" int flash_attention_varlen(
     // path, 4 on the single-core one), so it reads up to 7 entries past
     // the request's last one; the padding keeps that read legal
     uint32_t vPageTableAddr,   // uint32_t[P + 7], absolute V page numbers
-    uint32_t reqMetadataAddr,  // int32_t[3, batch]: q_lens, kv_lens, stages
+    uint32_t reqMetadataAddr,  
+    // int32_t[3, batch]: q_lens, kv_lens, stages
+    // q_lens contains each request's Q tokens length
+    // kv_lens contains each request's KV tokens length
     uint32_t qPieOffsetsAddr,  // uint32_t[q_pie], channel-group index table
     uint32_t outAddr,          // q_dtype[q_pie, total_q, 16], write only
     uint32_t batchSize,
@@ -195,8 +198,20 @@ segments of one token block are `total_q * 32` bytes apart, and `total_q` is a
 runtime value, while a `TensorView`'s stride must be a constant. Splitting the
 load per pie would cost `q_pie` transfers; instead the stride is fixed at the
 128-byte granule and the runtime part is moved into `MGATHER` indices, which
-are read from memory. The table is just `p * total_q / 4`, computed once on
-the host.
+are read from memory.
+
+The table is just `p * total_q / 4`, so the obvious question is why the scalar
+core does not compute it at entry instead of taking it as an argument. The
+arithmetic is not the obstacle: `MGATHER` does not read its indices from
+scalar registers at all. They have to be sitting in the engine's gather
+parameter area, which is filled by an RDMA from memory — so the table must
+exist as *data* before the gather, and a value in a register has no path into
+a DMA configuration. The kernel has nowhere to put it: Q, both page tables and
+the metadata are read-only, O is the output, and there is no scratch region in
+TCM it may write. That makes this a provisional argument rather than a
+fundamental one; given a kernel-owned TCM region — and a confirmation that an
+RDMA reliably sees a scalar write to it, which has not been verified — the
+entry could fill the table itself and drop the parameter.
 
 That the choice is made on transfer count rather than on bytes is worth
 stating here, because it recurs: every static DMA instruction in the emitted
