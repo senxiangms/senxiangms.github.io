@@ -399,7 +399,7 @@ This is the heart. Per KV block, in order:
 
 | # | Engine | Operation |
 |---|---|---|
-| 1 | RDMA | gather the block's K and V pages into L2 |
+| 1 | RDMA (read DMA) | gather the block's K and V pages into L2 |
 | 2 | TDMA | `TMASKGEN` builds the causal / tail mask |
 | 3 | Tensor | `S = Q K^T` |
 | 4 | DLT | `TMOV` S, NZ to ND |
@@ -511,19 +511,3 @@ consequence of the same machinery rather than of the algorithm: task handles
 entering a loop must be real tasks, and each task's consumer count is fixed at
 compile time, so the last two blocks need their missing consumers supplied.
 
-# 5. What the kernel says about the API, and about the hardware
-
-*TBD.* Short closing section:
-
-- Which parts of the tile API carried their weight: valid-vs-capacity shapes
-  for every ragged case, location in the type, operand layouts that absorb the
-  transposes, task handles instead of barriers.
-- Which hardware rules the API turned into compile errors, and which ones it
-  cannot see — the L2 group separation, the DMA site budget, and bank
-  disjointness are still budgets the author has to reason about.
-- Accuracy, measured: blocking and online softmax contribute about 2e-7 of
-  normalised error, while writing P back as bf16 contributes about 1e-3. The
-  implementation sits where the baseline predicts, which is the actual
-  argument that it is correct.
-- What a DSL would still have to decide: block sizes, buffer assignment, the
-  work split itself.
