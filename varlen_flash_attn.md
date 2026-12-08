@@ -380,6 +380,13 @@ negative number. Not `-inf`, because the DLT immediate generator carries only
 16 bits and repeats them across a 32-bit element; the kernel writes
 `0xFF7FFF7F`, about `-3.4e38`, which starts the recurrence identically.
 
+That state is three things, one entry per query row of the core's tile: `m`,
+the largest score the row has seen so far; `l`, the sum of `exp(score - m)`
+over every KV block already processed; and `O`, the output accumulated under
+the current `m`. They are what replaces the `[n, n]` matrix from part 1 — the
+whole memory of the softmax, sixteen rows wide, carried from one KV block to
+the next and consumed once at the end. Nothing else survives a block.
+
 `m` and `l` are `[1][16]` row vectors in L2, and the same 64 bytes is read two
 ways: as a `ColMajor` column vector when it is the operand of a row reduction
 or a row broadcast, and as a `1 x 16` row-major tile for ordinary element-wise
