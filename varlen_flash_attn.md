@@ -248,7 +248,7 @@ adjacent nodes, each slice a whole number of 16-channel pies.
 Because the two head counts differ under GQA, the same node can hold a whole Q
 head and half a KV head — which is what decides whether it can compute alone:
 
-| Case | Q here | KV here | Needs a NoC gather |
+| Case | Q held locally | KV held locally | Needs a NoC gather |
 |---|---|---|---|
 | MHA | whole head | whole head | no |
 | GQA, local | whole head | whole head, shared by several Q heads | no |
