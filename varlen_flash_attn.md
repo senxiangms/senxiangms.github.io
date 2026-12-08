@@ -349,114 +349,160 @@ the four-core path has 16 rows per core but only a quarter of each KV block,
 while the single-core path has the same 16 rows and the *whole* block, so
 their worst cases never coincide.
 
-# 4. The pipeline, step by step, in tile API calls
+# 4. The pipeline: three calls per Q block
 
-*TBD.* Each stage gets its tile types, its API calls, and the hardware rules
-the API checks. The spine is the eleven-step chain `accumulate()` runs per KV
-block, but the stages that happen once per Q block come first.
+One Q block is the whole algorithm in three calls — `beginAttention` once,
+`accumulate` once per KV block, `endAttention` once — and each of them returns
+task handles rather than results. A C++ return means *submitted*; what the
+handles express is which engine must wait for which.
 
-## 4.1 Loading the Q block
+The state threaded through them is two handles:
 
-- One `MGATHER` rather than `q_pie` separate `TLOAD`s, for the site-budget
-  reason from part 2; the index table supplies the runtime stride.
-- Q arrives already in the `K'MK16` dimension order the matmul wants, so there
-  is no transpose — a case where the layout work was done by whoever wrote the
-  cache, not by the kernel.
-- Ragged windows: read strictly in bounds, zero the padding rows rather than
-  trusting the mask, because an out-of-bounds TCM read is a real fault.
+```cpp
+struct BlockTasks { AGTask qReady, stateReady; };
+```
 
-## 4.2 Gathering K and V pages
+`qReady` says the Q tile is resident; `stateReady` rolls forward, each
+`accumulate` returning one that covers everything the previous block touched,
+which is what makes reusing the temporaries of a slot safe.
 
-- Page table → `MGATHER` in RDMA gather mode for full 8-page blocks, per-page
-  `TLOAD` for the tail block.
-- The seven-entry page-table padding at the end of the table, and why it is in
-  the contract: a tail block still gathers a compile-time-fixed number of
-  pages.
-- The two landing layouts, chosen so the tensor engine can take B straight
-  from L2: K as `TileRightL2`, V as a D-major `TileRightSwapL2` so that the
-  transpose for `P * V` is done by the operand layout and not by a pass.
-- Four-core interleaving in 128-byte stripes, reassembled by the matmul's
-  `w_l2wt_remap_en`, versus the single-core path's contiguous block.
+## `beginAttention`: Q in, state zeroed
 
-## 4.3 Initialising the online-softmax state
+Two things happen, and neither is per KV block. Q is loaded with a single
+`MGATHER` — one transfer for all `q_pie` channel groups, the index table from
+part 2 supplying the runtime stride — into the `TileLeft` layout the tensor
+engine wants. No transpose is needed: Q already sits in TCM in the dimension
+order the matmul reads.
 
-- Accumulator and per-row sum to zero, per-row max to a large negative value —
-  three chained `TEXPANDS`.
-- Why the max is not `-inf`: the DLT immediate generator carries 16 bits and
-  repeats them for a 32-bit element, so the kernel writes `0xFF7FFF7F`, which
-  starts the recurrence identically.
-- Why `m` and `l` are stored as `[1][rows]` row vectors, and the trick of one
-  64-byte block serving both as a column vector for row-broadcast operands and
-  as a `1 x 16` row-major tile for ordinary vector math.
+Then the online-softmax state is initialised with three chained `TEXPANDS`:
+the output accumulator and the per-row sum to zero, the per-row max to a large
+negative number. Not `-inf`, because the DLT immediate generator carries only
+16 bits and repeats them across a 32-bit element; the kernel writes
+`0xFF7FFF7F`, about `-3.4e38`, which starts the recurrence identically.
 
-## 4.4 The eleven steps of one KV block
+`m` and `l` are `[1][16]` row vectors in L2, and the same 64 bytes is read two
+ways: as a `ColMajor` column vector when it is the operand of a row reduction
+or a row broadcast, and as a `1 x 16` row-major tile for ordinary element-wise
+vector math. Two tile types over one address, which the API allows precisely
+because layout is a property of the type rather than of the storage.
 
-A table, one row per step, with engine, operation and bytes — then the
-constraints that produced that exact shape:
+## `accumulate`: one KV block, eleven steps
 
-1. Tensor: `S = Q K^T`
-2. TDMA: `TMASKGEN` builds the causal/tail mask
-3. DLT: `TMOV` S from NZ to ND
-4. Vector: `t = S * scale + mask`, `m_blk = rowmax(t)`, `m_new = max(m_blk, m_old)`
-5. Vector: `alpha = exp(m_old - m_new)`
-6. Vector: `P = exp(t - m_new)`, narrowed to 16 bits on write-back
-7. Vector: `l_blk = rowsum(P)`
-8. DLT: `TMOV` P from ND to NZ
-9. Tensor: `partial = P V`
-10. DLT: `TMOV` partial from NZ to ND
-11. Vector: `O = alpha * O + partial`, `l = alpha * l + l_blk`
+This is the heart. Per KV block, in order:
 
-- Why there are three DLT conversions: vector operands must be ND, matmul
-  operands are NZ.
-- Why `TMATMUL` cannot accumulate into C, which is what forces step 11 to
-  exist at all.
-- Why steps 4–7 and 11 cannot be one `VecKernel`: a vector task has exactly
-  one output group, so kernels are split by output, not by convenience.
-- Why `TMOV`'s dtype conversion makes step 6's narrowing free.
-- How a 16 x 128 fp32 tile is processed through a 16 KiB L1 — batching, and
-  the rule that every `TMOV` in one kernel must have the same batch count.
-- The fully masked row, which needs no special case: `m_blk = -inf` gives
-  `alpha = 1`, `rowsum(P) = 0`, and the accumulator is left untouched.
+| # | Engine | Operation |
+|---|---|---|
+| 1 | RDMA | gather the block's K and V pages into L2 |
+| 2 | TDMA | `TMASKGEN` builds the causal / tail mask |
+| 3 | Tensor | `S = Q K^T` |
+| 4 | DLT | `TMOV` S, NZ to ND |
+| 5 | Vector | `t = S * scale + mask`, `m_blk = rowmax(t)`, `m_new = max(m_blk, m)` |
+| 6 | Vector | `alpha = exp(m - m_new)` |
+| 7 | Vector | `P = exp(t - m_new)`, narrowed to 16 bits on write-back |
+| 8 | Vector | `l_blk = rowsum(P)` |
+| 9 | DLT | `TMOV` P, ND to NZ |
+| 10 | Tensor | `partial = P V` |
+| 11 | Vector | `O = alpha * O + partial`, `l = alpha * l + l_blk` |
 
-## 4.5 The mask
+Three hardware facts give it that shape, and they are worth more than the step
+list itself:
 
-- `TMASKGEN` as a TDMA operation with no source, generating the per-row causal
-  boundary from block indices rather than materialising it on the host.
-- Three things the mask absorbs at once: per-request causal structure,
-  the ragged KV tail, and the padding rows that exist only because every block
-  computes 16 rows.
-- Chunk prefill: `prefix_len = kv_len - q_len`, fully visible prefix plus an
-  in-block causal triangle.
+- **`TMATMUL` does not accumulate into C.** Step 10 can only write a scratch
+  tile, which is why step 11 exists as a separate vector pass rather than
+  being folded into the multiply.
+- **Vector operands must be ND; matmul operands are NZ.** Hence three DLT
+  conversions — steps 4, 9, and one on `partial` before step 11. `O` is only
+  ever touched by the vector engine, so it stays ND throughout.
+- **A vector task has exactly one output group.** Steps 5 to 8 cannot be one
+  kernel however much they want to be; they are split by *output*, not by
+  convenience. Within one kernel several instructions may still be chained.
 
-## 4.6 Epilogue: normalise and store
+In tile API terms the first half reads like this, with the real code's
+addresses and guards removed:
 
-- `O / l` with no divider in the hardware: `TROWEXPANDDIV` is internally a
-  reciprocal followed by a row-broadcast multiply, with a bank-disjointness
-  rule on the temporary.
-- **Bounded write-back.** The output window is 4-row aligned and may cover
-  tokens of a neighbouring request, while WDMA cannot write less than 128
-  bytes — so the kernel pre-reads the whole window, merges `[firstRow,
-  firstRow + validRows)` in L2, and writes the window back whole.
-- Why `mergeWindow` is expanded per valid row, and how that expansion is what
-  caps the window at 4 rows: N rows means N `TMOV` sites and 2N DLT slots out
-  of 64.
+```cpp
+AGTask key   = gather(slot, Layout::keyOffset,   keySource,   stateReady);
+AGTask value = gather(slot, Layout::valueOffset, valueSource, stateReady);
+AGTask masked = buildMask<rows, tokens, cores>(maskAddr, plan, stateReady);
 
-## 4.7 Making it overlap
+TileLeft<Element, rows, qChannels>      query;    TASSIGN(query, qAddr);
+TileRightL2<Element, kvChannels, tokens> keyTile; TASSIGN(keyTile, kAddr);
+TileAcc<float, rows, tokens>             score;   TASSIGN(score, sAddr);
+Tile<TileType::L2, float, rows, tokens>  scoreNd; TASSIGN(scoreNd, sNdAddr);
 
-- The dependency graph of one KV block, drawn out: what must serialise
-  (3→4→6→8→9→10→11, and step 11 on the previous block's step 11) and what can
-  overlap (mask generation, V's gather, the next block's gathers).
-- Two slots alternating, dependencies carried across heads and requests; a
-  reused slot waits on its own previous write-back, the other slot's load and
-  compute overlap freely.
-- `seed()` and `drain()`: why the slot handles start from placeholder tasks
-  (an empty handle entering a loop PHI is rejected by the backend) and why the
-  tail needs two drains (notification counts are fixed at compile time, so the
-  last two blocks' missing consumers must be supplied).
-- The one `wait` per batch — and the honest caveat that "no waiting" is a
-  software statement: CFG buffer handshakes and per-engine outstanding limits
-  (16 for the DMA engines, none at all for DLT, Vector and Tensor) can still
-  stall the scalar core on a submit.
+AGTask converted = TMOV(spread<cores>(scoreNd), spread<cores>(score),
+                        TMATMUL(spread<cores>(score), spread<cores>(query),
+                                keyTile, stateReady, key));
+
+VecKernel reduceKernel(cores, 0);
+TMOV(reduceKernel, wideA, scoreNd);          // L2 to vector L1, batched
+TROWMAX(reduceKernel, column, wideA);
+TMOV(reduceKernel, blockMaxColumn, column);
+AGTask reduced = reduceKernel.submit(scaled);
+```
+
+Three things in there are the article's argument in miniature. The transpose
+in `Q K^T` is not a pass — `TileRightL2` is the layout the tensor engine reads
+B in, and the gather landed the pages that way. The dependencies are
+arguments, not barriers: `TMATMUL` waits for `stateReady` and `key`, `TMOV`
+waits for the matmul, and nothing else is said. And `spread<cores>` is the
+sharp edge: every tensor and DLT operand has to be wrapped per core, because a
+plain tile submits to core 0 only — forget it on one operand and the other
+three cores keep their previous contents, silently and without an error.
+
+A fully masked row needs no special case anywhere in the chain. `m_blk` comes
+out `-inf`, so `m_new = m`, `alpha = 1`, `rowsum(P) = 0`, and the accumulator
+is left exactly as it was — which is what makes the padding rows of a 4-row
+window harmless.
+
+## `endAttention`: normalise, then write only what is yours
+
+The division is the interesting half of an otherwise dull step. The hardware
+has no divider, so `TROWEXPANDDIV` is internally a reciprocal followed by a
+row-broadcast multiply, needing a same-shaped temporary that shares no L1 bank
+with the source or destination.
+
+The store is where varlen comes back one last time. The output window is
+4-row aligned and may overlap tokens belonging to the neighbouring request,
+while WDMA cannot write less than 128 bytes — so the kernel reads the whole
+window back from TCM, merges only `[firstRow, firstRow + validRows)` into it
+in L2, and writes the window out whole. The merge is a `TMOV` per valid row,
+expanded at compile time and selected at run time, which is also why the
+window is 4 rows and not 16: N rows means N DLT sites out of a budget of 64.
+
+## What overlaps with what
+
+Within one KV block the chain is mostly serial, and the pipeline comes from
+the edges that are *not* there:
+
+```text
+ (1) gather K, V     <- previous stateReady
+ (2) mask            <- nothing
+ (3) S = Q K^T       <- qReady, (1) K, previous stateReady
+ (4) S_nd            <- (3)
+ (5) m_new           <- (4), (2)
+ (6) alpha           <- (5)
+ (7) P               <- (4), (5)
+ (8) l_blk           <- (7)
+ (9) P_nz            <- (7)
+ (10) partial        <- (9), (1) V
+ (11) O, l           <- (6), (8), (10), and (11) of the previous block
+```
+
+Mask generation never waits for the matmul. V's gather only has to beat step
+10. The next block's gathers can start once step 5 has read what they would
+overwrite. What is strictly serial is `4 → 5 → 7 → 9 → 10 → 11`, plus step 11
+on the previous block's step 11 — the online softmax recurrence itself.
+
+Above that, the two slots from part 3 overlap whole Q blocks: while one slot
+computes, the other loads, and a slot waits only on its own previous
+write-back. The scalar core issues all of it and blocks exactly once, after
+the last block, on a single handle whose dependency chain covers both slots.
+
+That the loop needs a `seed` before it and two `drain` calls after it is a
+consequence of the same machinery rather than of the algorithm: task handles
+entering a loop must be real tasks, and each task's consumer count is fixed at
+compile time, so the last two blocks need their missing consumers supplied.
 
 # 5. What the kernel says about the API, and about the hardware
 
