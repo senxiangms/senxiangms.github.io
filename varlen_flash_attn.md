@@ -231,45 +231,122 @@ The split between what is fixed and what is passed:
 
 # 3. Splitting the workload, and the loop skeleton on one NoC node
 
-*TBD.* What this section covers:
+A NoC node is one scalar core, a TCM they share, and four compute cores with
+256 KiB of L2 and 16 KiB of vector L1 each. Sixteen nodes are launched;
+`nodeUsed` says how many of them compute, and the rest run the entry and exit
+sync and nothing else. The scalar core only issues work — every loop below is
+a submission loop, not a compute loop.
 
-- **The hardware shape.** A NoC node is one scalar core, a shared TCM and four
-  compute cores, each with its own 256 KiB L2 and 16 KiB vector L1. Sixteen
-  nodes are launched; `nodeUsed` decides how many actually compute, and the
-  rest still take part in the entry/exit sync.
-- **Between nodes: split by head and channel.** With enough heads each node
-  owns whole heads; with fewer heads than nodes, one head's channels are split
-  across neighbouring nodes. Q is assigned by Q-head count, K/V by KV-head
-  count, so under GQA the same node can hold a whole Q head and half a KV
-  head. The resulting five cases — MHA, GQA local, GQARound, StandRound,
-  GQAAllRound — and which of them need a NoC gather before computing.
-- What is deliberately *not* done: no head padding, no replicating a whole KV
-  head on several nodes, and no cross-node merge of partial softmax state. A
-  sharded Q head is recomputed on each node of its group instead.
-- **Inside a node: split by Q rows across four cores.** The loop order is
-  `request → local Q head → Q row block → KV block`. A full Q block is 64
-  rows, 16 per core; unaligned head and tail windows are 4 rows on core 0
-  alone, and so is decode.
-- **Why every block computes a full 16 rows anyway.** Two compile-time rules
-  force it — `TMATMUL` requires fully valid tiles, and the row-broadcast
-  instructions require a multiple of 16 valid rows — so `validRows` only
-  decides which rows are written back. The cost, and why it is acceptable for
-  decode and tail windows.
-- **How many ragged blocks there are**: at most one head window, up to sixteen
-  tail windows, and why the tail can never return to a full block.
-- **KV block size**: 128 tokens (8 pages) on the four-core path, 64 tokens
-  (4 pages) on the single-core path. The upper bound is L2 with double
-  buffering; the lower bound is `TMASKGEN`, which describes a mask row in
-  128-byte units.
-- **The loop skeleton.** Pseudocode for one node: the dispatch over requests,
-  the per-Q-block `beginAttention` / `accumulate` / `endAttention` triple, and
-  the two buffer slots alternating by a *runtime* slot index — compile-time
-  slots would double the DMA site count.
-- **The L2 budget.** Three 32 KiB groups per slot, 96 KiB a slot, 192 KiB for
-  both. Byte ranges that do not overlap are not enough: the A/B/C ports of a
-  matmul and the src/dst of a DLT move are concurrent, and two of them in the
-  same group is a hardware conflict, so the grouping is itself a
-  `static_assert`ed design.
+## Between nodes: heads and channels
+
+Each computing node walks *all* requests and keeps the full `total_q` token
+dimension. What is split between nodes is heads: Q by the Q-head count, K and
+V by the KV-head count. With at least as many heads as nodes, a node owns
+whole heads; with fewer, one head's channels are divided among `T / H`
+adjacent nodes, each slice a whole number of 16-channel pies.
+
+Because the two head counts differ under GQA, the same node can hold a whole Q
+head and half a KV head — which is what decides whether it can compute alone:
+
+| Case | Q here | KV here | Needs a NoC gather |
+|---|---|---|---|
+| MHA | whole head | whole head | no |
+| GQA, local | whole head | whole head, shared by several Q heads | no |
+| GQARound | whole head | channel slice | K, V |
+| StandRound | channel slice | channel slice | Q, K, V |
+| GQAAllRound | channel slice | channel slice | Q, K, V |
+
+Three things are deliberately not done. Heads are not padded to make the
+division come out. A whole KV head is not replicated into several nodes'
+caches. And partial softmax state is never merged across nodes — when Q is
+sharded, every node in the group recomputes that head and writes back only its
+own channels. The first version implements the local cases; a sharded head
+returns a status code rather than pretending.
+
+## Inside a node: Q rows across four cores
+
+The submission order is `request → local Q head → Q row block → KV block`,
+with the KV loop innermost because the online softmax state belongs to one Q
+block and must stay put while the KV blocks stream past it.
+
+A full Q block is 64 rows, 16 to each core. Everything else runs on core 0
+alone in a 4-row window: the head of a request whose first token is not
+4-aligned, every tail block once fewer than 64 rows remain, and decode. The
+4 is the DMA granule again — four tokens of one pie are 128 bytes.
+
+Those windows are the ragged case, and there are more of them than one expects.
+At most one head window per request, since consuming `4 - (start % 4)` rows
+makes everything after it aligned. But the tail is bounded only by
+`ceil(n / 4)` with `n < 64`: a full block needs 64 remaining rows and the
+remainder only shrinks, so a request can end in up to sixteen windows.
+`q_len = 63` produces no full block at all.
+
+**Every block computes 16 rows regardless.** Two compile-time rules leave no
+choice: `TMATMUL` requires fully valid tiles, and the row-broadcast
+instructions the online softmax needs require a valid row count that is a
+multiple of 16. So a 4-row window is computed as 16 rows with the extra tokens
+masked off, a decode computes 16 rows to use one, and `validRows` survives
+only as the bound on what is written back. For decode this is nearly free — it
+is bandwidth-bound on the KV cache anyway — and for tail windows it is the
+price of not having a second code path.
+
+**KV blocks are 128 tokens on the four-core path and 64 on the single-core
+one** — 8 and 4 pages. The upper bound is L2 with two slots live; the lower
+bound is `TMASKGEN`, which describes a mask row in 128-byte units, so a 16-bit
+mask row has to be a multiple of 64 tokens. 64 is therefore the only value the
+single-core path can take: 128 does not fit, and 32 cannot be described.
+
+## The loop skeleton
+
+```cpp
+for (uint32_t r = 0; r < batchSize; ++r) {
+  const RequestWork request{...};              // lengths, stage, cursors
+  for (uint32_t h = 0; h < localQHeads; ++h) {
+    for (uint32_t q = 0; q < qLen; ) {
+      const auto block = queryBlock(request, q);  // 64 rows, or a window
+      submitQueryBlock(slot, request, head, block, pipeline, tasks);
+      slot ^= 1;                                   // runtime, not a template
+      q += block.validRows;
+    }
+  }
+  firstQTokenIdx += qLen;
+  pageOffset += pageCount(kvLen);
+}
+wait(tasks.prevOutput);                            // the only scalar wait
+```
+
+and one Q block is the whole of Flash Attention in three calls:
+
+```cpp
+auto tasks = beginAttention(slot, ...);            // load Q, init m, l, O
+for (uint32_t k = 0; k < kvLimit; k += kvBlockTokens)
+  tasks = accumulate(slot, ..., kv, tasks);        // one KV block
+outputStored = endAttention(slot, ..., tasks);     // normalise, store O
+```
+
+Two details in there matter more than they look. `kvLimit` stops at the last
+KV token the block's final row can see, so causal masking saves whole blocks
+rather than only zeroing entries. And `slot` alternates at *run time*: the two
+buffer slots exist so the next Q block loads while this one computes, but
+making the slot a template parameter would compile the pipeline twice and
+double its DMA sites, which the 128-slot budget does not allow. The addresses
+inside a slot are bound by `TASSIGN` at run time anyway.
+
+## The L2 budget
+
+Each slot is three 32 KiB L2 groups — 96 KiB, 192 KiB for both, out of 256 KiB
+per core. The grouping is not an allocation convenience. Non-overlapping byte
+ranges are not enough on this hardware: the A, B and C ports of one `TMATMUL`,
+or the source and destination of one `TMOV`, are concurrent accesses, and two
+of them in the same 32 KiB group is a hardware conflict rather than a
+slowdown. The slot layout is solved against that constraint and checked by
+`static_assert`, and making every slot an exact number of groups is what keeps
+the second slot's regions separated for free.
+
+The grouping also explains why the two block shapes share one set of regions:
+the four-core path has 16 rows per core but only a quarter of each KV block,
+while the single-core path has the same 16 rows and the *whole* block, so
+their worst cases never coincide.
 
 # 4. The pipeline, step by step, in tile API calls
 
