@@ -359,7 +359,7 @@ handles express is which engine must wait for which.
 The state threaded through them is two handles:
 
 ```cpp
-struct BlockTasks { AGTask qReady, stateReady; };
+struct BlockTasks { AsyncTask qReady, stateReady; };
 ```
 
 `qReady` says the Q tile is resident; `stateReady` rolls forward, each
@@ -421,16 +421,16 @@ In tile API terms the first half reads like this, with the real code's
 addresses and guards removed:
 
 ```cpp
-AGTask key   = gather(slot, Layout::keyOffset,   keySource,   stateReady);
-AGTask value = gather(slot, Layout::valueOffset, valueSource, stateReady);
-AGTask masked = buildMask<rows, tokens, cores>(maskAddr, plan, stateReady);
+AsyncTask key   = gather(slot, Layout::keyOffset,   keySource,   stateReady);
+AsyncTask value = gather(slot, Layout::valueOffset, valueSource, stateReady);
+AsyncTask masked = buildMask<rows, tokens, cores>(maskAddr, plan, stateReady);
 
 TileLeft<Element, rows, qChannels>      query;    TASSIGN(query, qAddr);
 TileRightL2<Element, kvChannels, tokens> keyTile; TASSIGN(keyTile, kAddr);
 TileAcc<float, rows, tokens>             score;   TASSIGN(score, sAddr);
 Tile<TileType::L2, float, rows, tokens>  scoreNd; TASSIGN(scoreNd, sNdAddr);
 
-AGTask converted = TMOV(spread<cores>(scoreNd), spread<cores>(score),
+AsyncTask converted = TMOV(spread<cores>(scoreNd), spread<cores>(score),
                         TMATMUL(spread<cores>(score), spread<cores>(query),
                                 keyTile, stateReady, key));
 
@@ -438,7 +438,7 @@ VecKernel reduceKernel(cores, 0);
 TMOV(reduceKernel, wideA, scoreNd);          // L2 to vector L1, batched
 TROWMAX(reduceKernel, column, wideA);
 TMOV(reduceKernel, blockMaxColumn, column);
-AGTask reduced = reduceKernel.submit(scaled);
+AsyncTask reduced = reduceKernel.submit(scaled);
 ```
 
 Three things in there are the article's argument in miniature. The transpose
