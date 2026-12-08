@@ -16,8 +16,8 @@ It is the kernel worth writing up, because it uses every part of the API at
 once: ragged shapes handled three different ways — a valid shape smaller than
 the capacity shape, a generated mask, and a bounded write-back — two matmul
 operand layouts, gather from a page table, an online softmax whose state is
-carried across blocks in L2, and a software pipeline that overlaps four
-engines while the scalar core waits exactly once per batch.
+carried across blocks in L2, and a software pipeline that overlaps six engines
+while the scalar core waits exactly once per batch.
 
 # 1. What varlen paged Flash Attention is
 
@@ -231,7 +231,7 @@ The split between what is fixed and what is passed:
 
 # 3. Splitting the workload, and the loop skeleton on one NoC node
 
-A NoC node is one scalar core, a TCM they share, and four compute cores with
+A NoC node (or PE) is one scalar core, an attached DRAM, and 4 compute cores with
 256 KiB of L2 and 16 KiB of vector L1 each. Sixteen nodes are launched;
 `nodeUsed` says how many of them compute, and the rest run the entry and exit
 sync and nothing else. The scalar core only issues work — every loop below is
