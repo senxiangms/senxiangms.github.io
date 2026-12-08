@@ -263,7 +263,7 @@ sharded, every node in the group recomputes that head and writes back only its
 own channels. The first version implements the local cases; a sharded head
 returns a status code rather than pretending.
 
-## Inside a node: Q rows across four cores
+## Inside a node: Q rows (token dimension) across four cores
 
 The submission order is `request → local Q head → Q row block → KV block`,
 with the KV loop innermost because the online softmax state belongs to one Q
@@ -281,12 +281,13 @@ makes everything after it aligned. But the tail is bounded only by
 remainder only shrinks, so a request can end in up to sixteen windows.
 `q_len = 63` produces no full block at all.
 
-**Every block computes 16 rows regardless.** Two compile-time rules leave no
-choice: `TMATMUL` requires fully valid tiles, and the row-broadcast
+**Every core computes a full 16 rows regardless.** Two compile-time rules
+leave no choice: `TMATMUL` requires fully valid tiles, and the row-broadcast
 instructions the online softmax needs require a valid row count that is a
-multiple of 16. So a 4-row window is computed as 16 rows with the extra tokens
-masked off, a decode computes 16 rows to use one, and `validRows` survives
-only as the bound on what is written back. For decode this is nearly free — it
+multiple of 16. A full block is four of those tiles, one per core; a 4-row
+window is one tile with the extra tokens masked off, and a decode is one tile
+to use a single row. `validRows` survives only as the bound on what is written
+back. For decode this is nearly free — it
 is bandwidth-bound on the KV cache anyway — and for tail windows it is the
 price of not having a second code path.
 
