@@ -20,3 +20,4 @@ title: Making low-cost HPC
 - [2. Extending LLVM to Create Your Own Device Programming Language: LLVM intrinsic lowering](llvm_pass)
 - [Varlen Flash Attention using a Tile API](varlen_flash_attn)
 - [DLRM Sparse Feature Embedding Lookup: the input format](dlrm_embedding_lookup)
+- [DLRM Embedding Sharding: cutting tables and putting them back together](dlrm_sharding)
